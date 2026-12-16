@@ -142,10 +142,12 @@ def read_devfile(dev, path):
         if idx < 0:
             raise ValueError("missing stat archive")
         name_len = struct.unpack_from('<I', stat, offset + 2)[0]
-        size = struct.unpack_from('<I', stat, offset + 6 + name_len)[0]
+        # real AP stat: name, an unknown u32 (395 for a 167 B mapnames), THEN the size
+        size = struct.unpack_from('<I', stat, offset + 10 + name_len)[0]
     except (ValueError, struct.error) as e:
         raise DeviceTaskError(f"invalid stat response for {path}") from e
-    download_packet = client.build_download_pkt('C:/temp/' + path.rsplit('/', 1)[-1])
+    # the full relative path, as client.download_file sends it; a bare basename makes the AP stream nothing
+    download_packet = client.build_download_pkt('C:/temp/' + path)
     dev.write(client.EP_OUT, download_packet, timeout=client.TIMEOUT)
     pending, content = b"", bytearray()
     raw = None
@@ -153,6 +155,9 @@ def read_devfile(dev, path):
         try:
             chunk = bytes(dev.read(client.EP_IN, 512, timeout=client.TIMEOUT))
         except usb.core.USBTimeoutError as e:
+            # AP3 v1.2 firmware sends no MD5 ack: data then silence. Exact stat size still required.
+            if len(content) == size and not pending:
+                return bytes(content)
             raise DeviceTaskError(f"incomplete download or missing MD5 acknowledgement: {path}") from e
         if not chunk:
             raise DeviceTaskError(f"empty USB read during download: {path}")
@@ -458,6 +463,14 @@ def exec_reboot(dev, wee_cmd, clean_mapnames,
         if not _restore_mapnames_now(dev, clean_mapnames):
             raise MapnamesRestoreError("payload upload failed and clean mapnames could not be restored")
         return False
+    except (KeyboardInterrupt, SystemExit):
+        # An upload can reach the device before the host observes interruption.
+        # Disarm before exiting, including interruption just before the trigger.
+        if not _restore_mapnames_now(dev, clean_mapnames):
+            raise MapnamesRestoreError(
+                "operation interrupted and clean mapnames could not be restored; "
+                "reconnect and run --restore-mapnames with this unit's clean copy") from None
+        raise
     return True
 
 
@@ -1125,8 +1138,8 @@ def main():
         clean_mapnames = read_devfile(dev, P_MAPNAMES)
         if not clean_mapnames or clean_mapnames == b"33":
             raise ValueError
-    except Exception:
-        print("[!] Could not read this unit's mapnames; cannot proceed safely.")
+    except Exception as e:
+        print(f"[!] Could not read this unit's mapnames ({e!r}); cannot proceed safely.")
         return 1
     print(f"[init] captured this unit's mapnames ({len(clean_mapnames)}B) as restore reference.")
     if has_payload(clean_mapnames):

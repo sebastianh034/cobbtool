@@ -58,7 +58,7 @@ class SafetyTests(unittest.TestCase):
         import struct
         import usb.core
         name = b'mapnames'
-        stat = b'serialization::archive' + b'\0'*9 + b'\0\1' + struct.pack('<I', len(name)) + name + struct.pack('<I', len(data) if declared is None else declared)
+        stat = b'serialization::archive' + b'\0'*9 + b'\0\1' + struct.pack('<I', len(name)) + name + struct.pack('<I', 0x18b) + struct.pack('<I', len(data) if declared is None else declared)  # real AP: unknown u32, then size
         replies = iter(pieces)
         def read(*args, **kwargs):
             try:
@@ -76,16 +76,24 @@ class SafetyTests(unittest.TestCase):
             for pieces in ([wire], [wire[i:i+2] for i in range(0, len(wire), 2)]):
                 self.assertEqual(self.download(data, pieces), data)
 
+    def test_download_without_ack_needs_exact_size(self):
+        # AP3 v1.2 firmware: one data frame, then silence (no MD5 ack)
+        data = b'reflash=/ap-data/maps/x.ptm\n'
+        self.assertEqual(self.download(data, [protocol.build(1, data)]), data)
+        with self.assertRaises(c.DeviceTaskError):
+            self.download(data, [protocol.build(1, data[:5])])
+
     def test_download_accepts_raw_content_with_verified_ack(self):
         data = b'plain text map file'
         wire = data + protocol.build(1, hashlib.md5(data).hexdigest().encode())
         self.assertEqual(self.download(data, [wire[:4], wire[4:]]), data)
 
-    def test_download_rejects_missing_wrong_or_truncated_ack_and_wrong_size(self):
+    def test_download_rejects_wrong_or_truncated_ack_and_wrong_size(self):
+        # a missing ack alone is fine (real AP3 v1.2 sends none); see test_download_without_ack_needs_exact_size
         data = b'hello'
         content = protocol.build(1, data)
         ack = protocol.build(1, hashlib.md5(data).hexdigest().encode())
-        for wire in (content, content + protocol.build(1, b'0'*32), content + ack[:-2],
+        for wire in (content + protocol.build(1, b'0'*32), content + ack[:-2],
                      protocol.build(1, b'jello') + ack):
             with self.subTest(wire=wire), self.assertRaises(c.DeviceTaskError):
                 self.download(data, [wire])
