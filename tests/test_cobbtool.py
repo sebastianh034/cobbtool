@@ -264,6 +264,23 @@ def test_unmarry_skips_tcm_when_it_was_never_married():
     assert "cm1" not in wee, wee
 
 
+def test_tcm_state_minus_one_means_no_tcm_and_is_left_alone():
+    # AP3-VLK-002 1.7.3.0-17342 (ap-emu): readeeprom reports AP_CM1_STATE=-1,
+    # DS_INVALID in sh_funcs.sh -- no TCM ever paired. Was refused as "unknown".
+    live = {"AP_STATE": "1", "AP_VEHICLE": "VLK_CXCA_5G0906259A_15",
+            "AP_CM1_STATE": "-1", "AP_CM1_VEHICLE": "?"}
+    wee = _run_toggle(0, live)
+    assert "--state=0" in wee and "cm1" not in wee, wee
+    wee = _run_toggle(1, live, manifest={"eeprom": live})
+    assert "--state=1 --vehicle=VLK_CXCA_5G0906259A_15" in wee and "cm1" not in wee, wee
+
+
+def test_unknown_tcm_state_is_still_refused():
+    wee = _run_toggle(0, {"AP_STATE": "1", "AP_VEHICLE": "SUBA_US_WRXM_10",
+                          "AP_CM1_STATE": "2", "AP_CM1_VEHICLE": "?"})
+    assert wee == "", wee
+
+
 def test_unmarry_is_a_noop_when_already_uninstalled():
     wee = _run_toggle(0, {"AP_STATE": "0", "AP_VEHICLE": "?",
                           "AP_CM1_STATE": "0", "AP_CM1_VEHICLE": "?"})

@@ -58,8 +58,12 @@ def parse_dir_listing(resp: bytes, dirname: str) -> list[dict]:
         mtime, size = struct.unpack_from('<II', body, p)
 
         full = f"{dirname}/{name}" if dirname else name
-        needle = struct.pack('<I', len(full)) + full.encode()
-        hit = body.find(needle, p + 8)
+        # AP3-VLK 1.7.3 lists '.' entries bare ("settings", not "./settings")
+        for full in ([full, name] if dirname == "." else [full]):
+            needle = struct.pack('<I', len(full)) + full.encode()
+            hit = body.find(needle, p + 8)
+            if hit != -1:
+                break
         if hit == -1:
             break
         entries.append({"name": name, "path": full, "size": size, "mtime": mtime})

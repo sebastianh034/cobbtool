@@ -157,6 +157,52 @@ class SafetyTests(unittest.TestCase):
         read.assert_not_called()
         self.assertFalse(Path(c._manifest_path(STATUS)).exists())
 
+    def test_download_skips_zero_length_packets(self):
+        # AP3-VLK-002 1.7.3.0-17342 streams files in 2048 B writes; USB ends each
+        # full-packet transfer with a zero-length packet, read as b''
+        data = bytes(range(3, 256)) * 18          # 4554 B, first byte not 0x02 (raw)
+        pieces = [data[:2048], b'', data[2048:4096], b'', data[4096:]]
+        self.assertEqual(self.download(data, pieces), data)
+
+    def test_listing_of_dot_uses_bare_names(self):
+        # captured from AP3-VLK-002 1.7.3.0-17342 under ap-emu: entries under '.'
+        # carry no './' prefix (directories have size 0)
+        response = bytes.fromhex(
+            '020000017600011600000073657269616c697a6174696f6e3a3a617263686976650304040408010000000000'
+            '070000000001040000006c6f6773000000000000000000000000000000000000000000000000000001040000'
+            '006c6f677307000000646174616c6f670000000000000000000000000000000000000000000000000107000000'
+            '646174616c6f670700000070726573657473000000000000000000000000000000000000000000000000010700'
+            '000070726573657473040000006d61707300000000000000000000000000000000000000000000000001040000'
+            '006d6170730800000073657474696e677360ce226b650600000000000000000000000000000000000000080000'
+            '0073657474696e67730b0000006261636b7570636b73756d60ce226b0900000000000000000000000000000000'
+            '000000000b0000006261636b7570636b73756d06000000696d6167657300000000000000000000000000000000'
+            '00000000000000000106000000696d61676573a1988bd7')
+        with patch.object(c.backup_mod, 'flush_input'), patch.object(c.backup_mod, 'send', return_value=response):
+            entries = c.backup_mod.list_dir(None, '.', strict=True)
+        self.assertEqual({e['name']: e['size'] for e in entries if e['size']},
+                         {'settings': 1637, 'backupcksum': 9})
+
+    def test_debug_output_traces_usb(self):
+        import usb.core
+        replies = iter([bytearray(b'\x02abc')])
+        def read(ep, size, timeout=None):
+            try:
+                return next(replies)
+            except StopIteration:
+                raise usb.core.USBTimeoutError('end')
+        dev = c.trace_usb(SimpleNamespace(write=lambda ep, data, timeout=None: len(data), read=read))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(dev.write(0x03, b'\x02hi', timeout=5), 3)
+            self.assertEqual(bytes(dev.read(0x82, 512, timeout=5)), b'\x02abc')
+            with self.assertRaises(usb.core.USBTimeoutError):
+                dev.read(0x82, 512, timeout=5)
+        text = out.getvalue()
+        self.assertIn('USB > ep0x03 3B 026869', text)
+        self.assertIn('USB < ep0x82 4B 02616263', text)
+        self.assertIn('USB < ep0x82 timeout', text)
+        self.assertIs(c.trace_usb(dev), dev)          # wrapping twice is a no-op
+
     def test_incomplete_directory_listing_is_rejected(self):
         import struct
         response = b'serialization::archive' + b'\0'*9 + b'\0\0' + struct.pack('<I', 2)
@@ -199,7 +245,7 @@ class SafetyTests(unittest.TestCase):
         log = Path(self.tmp.name) / 'calls'
         output = Path(self.tmp.name) / 'cleanup'
         functions = []
-        for name in ('writeeeprom', 'mount', 'cp', 'cmp', 'sync', 'reboot'):
+        for name in ('writeeeprom', 'mount', 'cp', 'md5sum', 'grep', 'sync', 'reboot'):
             functions.append(f'{name}() {{ echo {name} >> "{log}"; return {1 if name == failing else 0}; }};')
         result = subprocess.run(['/bin/sh', '-c', '\n'.join(functions) + command.replace('/tmp/cleanup', str(output))], capture_output=True)
         calls = log.read_text().splitlines()
@@ -208,7 +254,7 @@ class SafetyTests(unittest.TestCase):
 
     def test_cleanup_dry_run_reports_no_success_after_failure(self):
         dry = self.capture_cleanup()['dry']
-        for failing in ('mount', 'cp', 'cmp', 'sync'):
+        for failing in ('mount', 'cp', 'grep', 'sync'):
             result, output, _ = self.shell(dry, failing)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn(b'CLEANUP_OK', output)
@@ -218,13 +264,22 @@ class SafetyTests(unittest.TestCase):
 
     def test_payload_disarms_after_write_failure_but_never_reboots_after_failure(self):
         payload = self.capture_cleanup()['payload']
-        for failing in ('writeeeprom', 'mount', 'cp', 'cmp', 'sync'):
+        for failing in ('writeeeprom', 'mount', 'cp', 'grep', 'sync'):
             _, _, calls = self.shell(payload, failing)
             self.assertNotIn('reboot', calls)
             if failing == 'writeeeprom':
                 self.assertIn('cp', calls)
         _, _, calls = self.shell(payload, None)
         self.assertEqual(calls[-1], 'reboot')
+
+    def test_cleanup_uses_only_applets_every_firmware_ships(self):
+        # AP3-VLK 1.7.3 and SUB busybox have no cmp; diagnostic_file evals the
+        # line inside double quotes, so a '"' would break the payload.
+        cap = self.capture_cleanup()
+        for cmd in (cap['dry'], cap['payload']):
+            self.assertNotIn('cmp ', cmd)
+            self.assertNotIn('"', cmd)
+            self.assertIn('md5sum < /user/ap-data/mapnames | grep -q ^' + hashlib.md5(CLEAN).hexdigest(), cmd)
 
     def test_failed_cleanup_gate_does_not_upload_payload(self):
         with patch.object(c, 'device_exec', return_value=b'cp failed\n'), patch.object(c, 'read_devfile', return_value=CLEAN), patch.object(c, 'upload_file') as upload:

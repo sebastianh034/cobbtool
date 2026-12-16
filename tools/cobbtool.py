@@ -17,7 +17,7 @@ offers a write, instead of trusting a part-number allowlist.
 
 Files in this folder used as proven primitives:  client.py, upload.py, protocol.py
 """
-import sys, os, re, time, json, hashlib, tempfile, struct
+import sys, os, re, time, json, hashlib, tempfile, struct, platform, traceback
 import usb.core, usb.util
 import client, upload
 import backup as backup_mod   # cmd 0x26 list_dir, so backups discover files rather than guess
@@ -28,6 +28,62 @@ import backup as backup_mod   # cmd 0x26 list_dir, so backups discover files rat
 # compatibility is established on the connected unit, not inferred from its SKU.
 VALIDATED      = {("AP3-SUB-003", "v1.7.4.2-24844")}
 UNITS_DIR      = os.path.join(_R, "units")
+
+# ---- debug output --------------------------------------------------------------
+# Printed to the terminal so a user reporting a problem can copy it: every USB
+# transfer (first TRACE_BYTES bytes, hex), stat sizes, listings and full tracebacks.
+TRACE_BYTES = 48
+
+
+def log(msg):
+    """Print a timestamped debug line."""
+    print(f"[debug {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def log_exc(context):
+    """Print the traceback of the exception being handled."""
+    log(f"{context}\n{traceback.format_exc()}")
+
+
+def trace_usb(dev):
+    """Log every bulk transfer on dev. Wraps the instance, so pyusb identity is kept."""
+    if (dev is None or getattr(dev, "_cobb_traced", False)
+            or not (hasattr(dev, "write") and hasattr(dev, "read"))):
+        return dev
+    raw_write, raw_read = dev.write, dev.read
+
+    def write(ep, data, timeout=None):
+        data = bytes(data)
+        log(f"USB > ep{ep:#04x} {len(data)}B {data[:TRACE_BYTES].hex()}")
+        try:
+            return raw_write(ep, data, timeout=timeout)
+        except usb.core.USBError as e:
+            log(f"USB > ep{ep:#04x} error {e!r}")
+            raise
+
+    def read(ep, size, timeout=None):
+        try:
+            data = raw_read(ep, size, timeout=timeout)
+        except usb.core.USBTimeoutError:
+            log(f"USB < ep{ep:#04x} timeout ({timeout} ms)")
+            raise
+        except usb.core.USBError as e:
+            log(f"USB < ep{ep:#04x} error {e!r}")
+            raise
+        log(f"USB < ep{ep:#04x} {len(data)}B {bytes(data[:TRACE_BYTES]).hex()}")
+        return data
+
+    dev.write, dev.read, dev._cobb_traced = write, read, True
+    return dev
+
+
+def log_header():
+    """Identify the exact build and environment at the top of the output."""
+    with open(os.path.abspath(__file__), "rb") as f:
+        build = hashlib.sha256(f.read()).hexdigest()[:12]
+    log(f"cobbtool sha256:{build}  python {sys.version.split()[0]}  {platform.platform()}  "
+        f"pyusb {getattr(usb, '__version__', '?')}  argv {sys.argv[1:]}")
+
 
 # device paths (relative to the USB sandbox root = /user/ap-user). The absolute
 # forms are confirmed on the connected unit by probe_unit() before any write.
@@ -114,14 +170,17 @@ def connect(quiet=False, expected_serial=None):
                 else:
                     usb.util.dispose_resources(dev)
             except (usb.core.USBError, DeviceTaskError, KeyError, ValueError) as e:
+                log_exc("connect: device rejected")
                 if not quiet:
                     print(f"[!] Cannot use USB device: {e}")
                 usb.util.dispose_resources(dev)
+        log(f"connect: {len(devices)} device(s) found, {len(matches)} usable")
         if len(matches) == 1:
-            return matches[0]
+            return trace_usb(matches[0])
         for dev in matches:
             usb.util.dispose_resources(dev)
     except Exception as e:
+        log_exc("connect: USB error")
         if not quiet:
             print(f"[!] USB error: {e}")
     return None
@@ -145,7 +204,9 @@ def read_devfile(dev, path):
         # real AP stat: name, an unknown u32 (395 for a 167 B mapnames), THEN the size
         size = struct.unpack_from('<I', stat, offset + 10 + name_len)[0]
     except (ValueError, struct.error) as e:
+        log(f"stat {path}: unparseable reply {len(stat)}B {stat[:96].hex()}")
         raise DeviceTaskError(f"invalid stat response for {path}") from e
+    log(f"stat {path}: size {size}")
     # the full relative path, as client.download_file sends it; a bare basename makes the AP stream nothing
     download_packet = client.build_download_pkt('C:/temp/' + path)
     dev.write(client.EP_OUT, download_packet, timeout=client.TIMEOUT)
@@ -158,9 +219,12 @@ def read_devfile(dev, path):
             # AP3 v1.2 firmware sends no MD5 ack: data then silence. Exact stat size still required.
             if len(content) == size and not pending:
                 return bytes(content)
-            raise DeviceTaskError(f"incomplete download or missing MD5 acknowledgement: {path}") from e
+            raise DeviceTaskError(f"incomplete download or missing MD5 acknowledgement: {path} "
+                                  f"(got {len(content)} of {size} B, {len(pending)} B unparsed)") from e
         if not chunk:
-            raise DeviceTaskError(f"empty USB read during download: {path}")
+            # zero-length packet: USB end-of-transfer after a write that filled its
+            # last packet (AP3-VLK 1.7.3 streams files in 2048 B writes). Not data.
+            continue
         pending += chunk
         if raw is None:
             raw = pending[0] != 2
@@ -420,9 +484,13 @@ def exec_reboot(dev, wee_cmd, clean_mapnames,
     # EEPROM, fail to restore mapnames, and reboot with a live payload. This
     # dry run changes nothing an unmarry would not change anyway: it copies the
     # verified clean mapnames over mapnames itself.
+    # No cmp on AP3 busybox (VLK 1.7.3, SUB); md5sum+grep fail closed if absent.
+    # No '"' anywhere: diagnostic_file evals the mapnames value inside "...".
+    same = ("md5sum < " + data_dir.rstrip("/") + "/mapnames | grep -q ^" +
+            hashlib.md5(clean_mapnames).hexdigest())
     dry = ("{ mount /user -o remount,rw && cp " + stage_dev + " " +
-           data_dir.rstrip("/") + "/mapnames && cmp " + stage_dev + " " + data_dir.rstrip("/") +
-           "/mapnames && sync && echo CLEANUP_OK; } "
+           data_dir.rstrip("/") + "/mapnames && " + same +
+           " && sync && echo CLEANUP_OK; } "
            "> /tmp/cleanup 2>&1")
     try:
         dry_out = device_exec(dev, dry, "cleanup", clean_mapnames)
@@ -438,8 +506,8 @@ def exec_reboot(dev, wee_cmd, clean_mapnames,
     # Always disarm after an EEPROM failure, but reboot only after a successful
     # write AND a verified cleanup. A failed cleanup must never reboot a payload.
     payload = (wee_cmd + "; write_rc=$?; mount /user -o remount,rw && cp " + stage_dev +
-               " " + data_dir.rstrip("/") + "/mapnames && cmp " + stage_dev + " " +
-               data_dir.rstrip("/") + "/mapnames && sync && test $write_rc -eq 0 && reboot -f")
+               " " + data_dir.rstrip("/") + "/mapnames && " + same +
+               " && sync && test $write_rc -eq 0 && reboot -f")
     keep = "\n".join(l for l in clean_mapnames.decode("latin1").splitlines() if not l.startswith("reflash="))
     poison = ("reflash=$(" + payload + ")\n" + keep + "\n").encode()
     try:
@@ -612,9 +680,11 @@ def _names_in(dev, devdir, fallback, sizes=None):
     try:
         entries = backup_mod.list_dir(dev, devdir, strict=True)
     except Exception as e:
+        log_exc(f"list {devdir}")
         print(f"[backup] cannot list {devdir} ({e.__class__.__name__}); "
               "falling back to known filenames")
         return [name for name in fallback if name not in BACKUP_SKIP], False
+    log(f"list {devdir}: " + ", ".join(f"{e['name']}={e.get('size')}" for e in entries))
     names = [e["name"] for e in entries
              if e.get("size", 0) > 0 and e["name"] not in BACKUP_SKIP]
     if not names:
@@ -685,6 +755,7 @@ def do_backup(dev, status, clean_mapnames, probe=None):
                     records[relative] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
                     saved.append(relative)
                 except (usb.core.USBError, DeviceTaskError) as e:
+                    log_exc(f"backup {relative}")
                     failures.append(relative)
                     print(f"[backup] {relative}: {e}")
         if failures or not saved:
@@ -905,6 +976,10 @@ def action_toggle(dev, status, clean_mapnames, probe, to_state):
         return dev
 
     tcm = bool(probe.get("has_tcm")) or "AP_CM1_STATE" in live
+    if live.get("AP_CM1_STATE") == "-1":
+        # DS_INVALID (sh_funcs.sh): no TCM was ever paired, e.g. AP3-VLK-002
+        # 1.7.3. Nothing to clear or restore; leave the TCM fields untouched.
+        tcm = False
     if tcm and "AP_CM1_STATE" not in live:
         print("[!] This unit supports TCM pairing, but readeeprom did not report "
               "AP_CM1_STATE. Refusing to guess whether a TCM is married.")
@@ -1139,6 +1214,7 @@ def main():
         if not clean_mapnames or clean_mapnames == b"33":
             raise ValueError
     except Exception as e:
+        log_exc("read mapnames")
         print(f"[!] Could not read this unit's mapnames ({e!r}); cannot proceed safely.")
         return 1
     print(f"[init] captured this unit's mapnames ({len(clean_mapnames)}B) as restore reference.")
@@ -1228,11 +1304,16 @@ if __name__ == "__main__":
             raise SystemExit(restore_mapnames(sys.argv[2]))
         print(USAGE)
         raise SystemExit(2)
+    log_header()
     try:
         raise SystemExit(main() or 0)
     except (MapnamesRestoreError, DeviceTaskError) as e:
+        log_exc("fatal")
         print(f"\n[!] {e}")
         raise SystemExit(3)
     except KeyboardInterrupt:
         print("\ninterrupted.")
         raise SystemExit(130)
+    except Exception:
+        log_exc("unexpected error")
+        raise
